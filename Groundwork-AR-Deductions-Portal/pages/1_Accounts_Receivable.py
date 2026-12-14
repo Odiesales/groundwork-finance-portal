@@ -5,7 +5,7 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-from utils.data import ar_transaction_masks, prep_ar
+from utils.data import prep_ar
 from utils.paths import AR_SNAPSHOT_DIR, CURRENT_AR_PATH
 from utils.ui import footer, page_header
 
@@ -105,16 +105,13 @@ def render_table(df, money_cols=None, integer_cols=None, max_height=560):
 
     display = df.copy()
     column_config = {}
-    formatters = {}
     for col in display.columns:
         if col in money_cols:
             display[col] = pd.to_numeric(display[col], errors="coerce").fillna(0.0)
-            # Pandas Styler is used for currency because Streamlit's printf-style
-            # NumberColumn format does not add thousands separators.
-            formatters[col] = "${:,.2f}"
+            column_config[col] = st.column_config.NumberColumn(col, format="$%.2f")
         elif col in integer_cols:
             display[col] = pd.to_numeric(display[col], errors="coerce").fillna(0).astype(int)
-            formatters[col] = "{:,.0f}"
+            column_config[col] = st.column_config.NumberColumn(col, format="%d")
 
     def highlight_status(value):
         text = str(value)
@@ -126,7 +123,7 @@ def render_table(df, money_cols=None, integer_cols=None, max_height=560):
             return "color:#B54708;font-weight:800"
         return ""
 
-    styler = display.style.format(formatters) if formatters else display.style
+    styler = display.style
     for col in ["Suggested Hold", "Priority"]:
         if col in display.columns:
             styler = styler.map(highlight_status, subset=[col])
@@ -172,25 +169,8 @@ df = raw_df.copy()
 
 st.sidebar.markdown('<div class="gw-filter-heading">AR Filters</div>', unsafe_allow_html=True)
 
-
-def ar_filter_values(frame, col):
-    values = frame[col].fillna("Unknown").astype(str).str.strip()
-    if col != "Transaction Type":
-        return values
-    # Group display choices without changing the source transaction labels.
-    grouped = values.copy()
-    invoice = values.str.fullmatch(r"invoice(?:\s*[\[{]\s*ar\s+invoice\s*[\]}])?", case=False, na=False)
-    masks = ar_transaction_masks(frame)
-    grouped.loc[invoice] = "Invoice"
-    grouped.loc[masks["credit"]] = "Credit memos"
-    grouped.loc[masks["payment"]] = "Payments"
-    grouped.loc[masks["chargeback"] | values.str.contains(r"\bar[-\s]*cb\b", case=False, regex=True, na=False)] = "AR-CB"
-    return grouped
-
-
 filter_specs = [
     ("Customer", "Reporting Customer", "ar_customer"),
-    ("Transaction Type", "Transaction Type", "ar_transaction_type_grouped"),
     ("Channel", channel_col, "ar_channel"),
     ("Sales Rep", "Sales Rep: Name", "ar_sales_rep"),
     ("Terms", "Terms: Name", "ar_terms"),
@@ -204,7 +184,7 @@ def reset_ar_filters():
 for label, col, key in filter_specs:
     if col not in df.columns:
         continue
-    values = sorted(v for v in ar_filter_values(raw_df, col).unique() if v)
+    values = sorted(v for v in raw_df[col].fillna("Unknown").astype(str).str.strip().unique() if v)
     choices = st.sidebar.multiselect(
         label,
         values,
@@ -212,15 +192,8 @@ for label, col, key in filter_specs:
         placeholder="All",
     )
     if choices:
-        normalized = ar_filter_values(df, col)
+        normalized = df[col].fillna("Unknown").astype(str).str.strip()
         df = df[normalized.isin(choices)]
-        # Compare the same selected population in both snapshots.
-        if not compare_raw_df.empty:
-            if col in compare_raw_df.columns:
-                compare_values = ar_filter_values(compare_raw_df, col)
-                compare_raw_df = compare_raw_df[compare_values.isin(choices)]
-            else:
-                compare_raw_df = compare_raw_df.iloc[0:0]
 
 st.sidebar.button("↻  Clear Filters", key="clear_ar_filters", on_click=reset_ar_filters, use_container_width=True)
 
@@ -254,14 +227,13 @@ if "Due Date" in df.columns:
 else:
     df["Due Date Parsed"] = pd.NaT
 
-transaction_masks = ar_transaction_masks(df)
-is_chargeback = transaction_masks["chargeback"]
-is_credit = transaction_masks["credit"]
-is_payment = transaction_masks["payment"]
-is_holdback = transaction_masks["holdback"]
+is_chargeback = df["Transaction Type Normalized"].str.contains("chargeback", na=False)
+is_credit = df["Transaction Type Normalized"].str.contains("credit", na=False)
+is_payment = df["Transaction Type Normalized"].str.contains("payment", na=False)
+is_holdback = df["Deduction Type Normalized"].eq("holdback")
 # Treat remaining open AR rows as invoices; this is more reliable across NetSuite export labels.
 is_invoice = ~(is_chargeback | is_credit | is_payment)
-is_recovery = transaction_masks["recovery"]
+is_recovery = df["Deduction Type Normalized"].isin({"duplicate pmt", "overpayment", "pmt transfer", "on account payment (oap)"})
 
 invoice_rows = df[is_invoice & ~is_holdback].copy()
 chargeback_rows = df[is_chargeback].copy()
@@ -281,10 +253,13 @@ def snapshot_metric_values(frame):
     work = frame.copy()
     work["Open Balance"] = pd.to_numeric(work.get("Open Balance", 0), errors="coerce").fillna(0)
     work["Bucket"] = work.get("Bucket", "Unknown").fillna("Unknown").astype(str).str.strip()
-    masks = ar_transaction_masks(work)
-    cb_mask = masks["chargeback"]
-    invoice_mask = masks["invoice"]
-    recovery_mask = masks["recovery"]
+    transaction = work.get("Transaction Type", "").fillna("").astype(str).str.casefold()
+    deduction = work.get("Deduction Type", "").fillna("").astype(str).str.casefold()
+    cb_mask = transaction.str.contains("chargeback", na=False)
+    credit_mask = transaction.str.contains("credit", na=False)
+    payment_mask = transaction.str.contains("payment", na=False)
+    invoice_mask = ~(cb_mask | credit_mask | payment_mask) & ~deduction.eq("holdback")
+    recovery_mask = cb_mask & deduction.isin({"duplicate pmt", "overpayment", "pmt transfer", "on account payment (oap)"})
     return {
         "Total AR": float(work["Open Balance"].sum()),
         "Past Due": float(work.loc[invoice_mask & work["Bucket"].isin(PAST_DUE_BUCKETS), "Open Balance"].sum()),
@@ -306,16 +281,16 @@ def wow_text(current, prior, inverse=False):
 
 comparison_metrics = snapshot_metric_values(compare_raw_df)
 
-section_start("Executive Summary", "Key AR exposure and collection-risk indicators for the selected snapshot.")
+section_start("Executive Summary — Invoices & Chargebacks", "Key AR exposure and collection-risk indicators for the selected snapshot.")
 past_due_pct = (past_due / total_ar) if total_ar else 0
 ninety_pct = (over_90 / total_ar) if total_ar else 0
 st.markdown(
     '<div class="kpi-grid">' + ''.join([
-        f'<div class="kpi-card"><div class="kpi-icon">$</div><div class="kpi-copy"><div class="kpi-label">Total AR</div><div class="kpi-value">{money(total_ar)}</div><div class="kpi-sub">{wow_text(total_ar, comparison_metrics["Total AR"] if comparison_metrics else None, inverse=True)}</div></div></div>',
-        f'<div class="kpi-card"><div class="kpi-icon">◷</div><div class="kpi-copy"><div class="kpi-label">Past Due</div><div class="kpi-value">{money(past_due)}</div><div class="kpi-sub">{past_due_pct:.2%} of AR • {wow_text(past_due, comparison_metrics["Past Due"] if comparison_metrics else None, inverse=True)}</div></div></div>',
-        f'<div class="kpi-card"><div class="kpi-icon">▤</div><div class="kpi-copy"><div class="kpi-label">Invoice 90+</div><div class="kpi-value">{money(over_90)}</div><div class="kpi-sub">{ninety_pct:.2%} of AR • {wow_text(over_90, comparison_metrics["Invoice 90+"] if comparison_metrics else None, inverse=True)}</div></div></div>',
+        f'<div class="kpi-card"><div class="kpi-icon">$</div><div class="kpi-copy"><div class="kpi-label">Total AR (Invoices + Chargebacks)</div><div class="kpi-value">{money(total_ar)}</div><div class="kpi-sub">{wow_text(total_ar, comparison_metrics["Total AR"] if comparison_metrics else None, inverse=True)}</div></div></div>',
+        f'<div class="kpi-card"><div class="kpi-icon">◷</div><div class="kpi-copy"><div class="kpi-label">Past Due (Invoices + Chargebacks)</div><div class="kpi-value">{money(past_due)}</div><div class="kpi-sub">{past_due_pct:.2%} of AR • {wow_text(past_due, comparison_metrics["Past Due"] if comparison_metrics else None, inverse=True)}</div></div></div>',
+        f'<div class="kpi-card"><div class="kpi-icon">▤</div><div class="kpi-copy"><div class="kpi-label">Invoice 90+ (Invoices + Chargebacks)</div><div class="kpi-value">{money(over_90)}</div><div class="kpi-sub">{ninety_pct:.2%} of AR • {wow_text(over_90, comparison_metrics["Invoice 90+"] if comparison_metrics else None, inverse=True)}</div></div></div>',
         f'<div class="kpi-card"><div class="kpi-icon">◇</div><div class="kpi-copy"><div class="kpi-label">Suggested Holds</div><div class="kpi-value">{hold_customer_count:,}</div><div class="kpi-sub">Customers</div></div></div>',
-        f'<div class="kpi-card"><div class="kpi-icon">⌑</div><div class="kpi-copy"><div class="kpi-label">Open Chargebacks</div><div class="kpi-value">{money(chargebacks)}</div><div class="kpi-sub">{len(chargeback_rows):,} chargebacks</div></div></div>',
+        f'<div class="kpi-card"><div class="kpi-icon">⌑</div><div class="kpi-copy"><div class="kpi-label">Open Chargebacks (Deductions)</div><div class="kpi-value">{money(chargebacks)}</div><div class="kpi-sub">{len(chargeback_rows):,} chargebacks</div></div></div>',
         f'<div class="kpi-card"><div class="kpi-icon">↻</div><div class="kpi-copy"><div class="kpi-label">CB Recoveries</div><div class="kpi-value">{money(cb_recoveries)}</div><div class="kpi-sub">{len(recovery_rows):,} recoveries</div></div></div>',
     ]) + '</div>',
     unsafe_allow_html=True,
@@ -324,9 +299,8 @@ section_end()
 
 records = []
 for customer, group in df.groupby("Reporting Customer", dropna=False):
-    group_masks = ar_transaction_masks(group)
-    inv = group[group_masks["invoice"]].copy()
-    cb = group[group_masks["chargeback"]].copy()
+    inv = group[(~group["Transaction Type Normalized"].str.contains("chargeback|credit|payment", regex=True, na=False)) & ~group["Deduction Type Normalized"].eq("holdback")].copy()
+    cb = group[group["Transaction Type Normalized"].str.contains("chargeback", na=False)].copy()
     positive_inv = inv[inv["Open Balance"] > 0]
     past_due_balance = inv.loc[inv["Bucket"].isin(PAST_DUE_BUCKETS), "Open Balance"].sum()
     bal_60 = inv.loc[inv["Bucket"].isin(OVER_60_BUCKETS), "Open Balance"].sum()
@@ -340,40 +314,16 @@ for customer, group in df.groupby("Reporting Customer", dropna=False):
         priority, reason = "Review CB", "Open chargeback balance"
     else:
         priority, reason = "Monitor", "No immediate collection risk"
-    # Top 25 reconciliation buckets:
-    # - Total Invoices includes all invoice-type open balances, including holdbacks.
-    # - Total Credits includes both credit memos and open payment/unapplied-payment balances.
-    # - Total Chargebacks includes chargeback balances.
-    # These three categories are mutually exclusive and exhaustive, so they tie to Total AR.
-    credit_or_payment = group[group_masks["credit"] | group_masks["payment"]].copy()
-    invoice_all = group[~(group_masks["chargeback"] | group_masks["credit"] | group_masks["payment"])].copy()
-    total_invoices = invoice_all["Open Balance"].sum()
-    total_credits = credit_or_payment["Open Balance"].sum()
-    total_chargebacks = cb["Open Balance"].sum()
-
     records.append({
-        "Customer": customer,
-        "Total Invoices": total_invoices,
-        "Total Credits": total_credits,
-        "Total Chargebacks": total_chargebacks,
-        "Total AR": group["Open Balance"].sum(),
-        "Past Due": past_due_balance,
-        "60+": bal_60,
-        "90+": bal_90,
-        "Chargebacks": total_chargebacks,
-        "Oldest Invoice Days": oldest_age,
-        "Next Due Date": date_display(next_due),
+        "Customer": customer, "Total AR": group["Open Balance"].sum(), "Past Due": past_due_balance,
+        "60+": bal_60, "90+": bal_90, "Chargebacks": cb["Open Balance"].sum(),
+        "Oldest Invoice Days": oldest_age, "Next Due Date": date_display(next_due),
         "Channel": first_nonblank(group[channel_col]),
-        "Terms": first_nonblank(group["Terms: Name"]),
-        "Sales Rep": first_nonblank(group["Sales Rep: Name"]),
-        "Suggested Hold": "Yes" if suggested_hold else "No",
-        "Status": "—",
-        "Priority": priority,
-        "Reason": reason,
+        "Terms": first_nonblank(group["Terms: Name"]), "Sales Rep": first_nonblank(group["Sales Rep: Name"]),
+        "Suggested Hold": "Yes" if suggested_hold else "No", "Status": "—", "Priority": priority, "Reason": reason,
     })
 CUSTOMER_SUMMARY_COLUMNS = [
-    "Customer", "Total Invoices", "Total Credits", "Total Chargebacks",
-    "Total AR", "Past Due", "60+", "90+", "Chargebacks",
+    "Customer", "Total AR", "Past Due", "60+", "90+", "Chargebacks",
     "Oldest Invoice Days", "Next Due Date", "Channel", "Terms", "Sales Rep",
     "Suggested Hold", "Status", "Priority", "Reason",
 ]
@@ -391,25 +341,12 @@ if limit is not None:
     export_source = export_source.head(limit)
 with c_export:
     st.download_button("⇩ Export CSV", export_source.to_csv(index=False).encode("utf-8"), f"AR_Customer_Exposure_{selected_as_of.replace('/', '-')}.csv", "text/csv", use_container_width=True)
-exposure_table = export_source[[
-    "Customer", "Channel", "Sales Rep", "Terms",
-    "Total Invoices", "Total Credits", "Total Chargebacks",
-    "Past Due", "Total AR"
-]].copy()
+exposure_table = export_source[["Customer", "Channel", "Sales Rep", "Terms", "Past Due", "Total AR"]].copy()
 exposure_table.insert(0, "Rank", range(1, len(exposure_table) + 1))
 exposure_table["% of Total AR"] = exposure_table["Total AR"].div(total_ar).fillna(0)
 st.dataframe(
-    exposure_table.style.format({
-        "Total Invoices": "${:,.2f}",
-        "Total Credits": "${:,.2f}",
-        "Total Chargebacks": "${:,.2f}",
-        "Past Due": "${:,.2f}",
-        "Total AR": "${:,.2f}",
-        "% of Total AR": "{:.2%}",
-    }),
-    use_container_width=True,
-    hide_index=True,
-    height=min(760, max(160, 38 * (len(exposure_table) + 1))),
+    exposure_table.style.format({"Past Due": "${:,.2f}", "Total AR": "${:,.2f}", "% of Total AR": "{:.2%}"}),
+    use_container_width=True, hide_index=True, height=min(760, max(160, 38 * (len(exposure_table) + 1))),
     column_config={"Rank": st.column_config.NumberColumn("Rank", format="%d")},
 )
 section_end()
@@ -507,15 +444,5 @@ render_table(terms_matrix, money_cols=BUCKET_ORDER + ["Grand Total"], max_height
 section_end()
 
 with st.expander("Transaction Detail"):
-    detail_display = df.copy()
-    detail_formats = {}
-    for col in ["Open Balance", "Amount", "Total AR", "Past Due"]:
-        if col in detail_display.columns:
-            detail_display[col] = pd.to_numeric(detail_display[col], errors="coerce")
-            detail_formats[col] = "${:,.2f}"
-    for col in ["Age", "Days Past Due"]:
-        if col in detail_display.columns:
-            detail_formats[col] = "{:,.0f}"
-    detail_styler = detail_display.style.format(detail_formats, na_rep="—")
-    st.dataframe(detail_styler, use_container_width=True, hide_index=True, height=620)
+    st.dataframe(df, use_container_width=True, hide_index=True, height=620)
 footer()

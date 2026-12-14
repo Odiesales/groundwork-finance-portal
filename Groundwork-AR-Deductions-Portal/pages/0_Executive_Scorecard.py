@@ -5,7 +5,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from utils.data import ar_transaction_masks, invoice_aging_values, load_ar_history
+from utils.data import load_ar_history
 from utils.ui import (
     GREEN, GREEN_2, YELLOW, RED, chart_layout, footer, format_money,
     insight_box, kpi_row, page_header, section, style_money_table,
@@ -32,18 +32,16 @@ def _position_metrics(df: pd.DataFrame) -> dict:
     if df.empty:
         return {"total":0, "past_due":0, "current_pct":0, "dso":0, "customers":0, "over_90":0}
     balances = pd.to_numeric(df["Open Balance"], errors="coerce").fillna(0)
-    metrics = invoice_aging_values(df)
-    total = metrics["Total AR"]
-    current = metrics["Current"]
-    past_due = metrics["Past Due"]
-    over_90 = metrics["Invoice 90+"]
-    invoice_mask = ar_transaction_masks(df)["invoice"]
+    total = balances.sum()
+    current = balances[df["Bucket"].fillna("").eq("Current")].sum()
+    past_due = total - current
+    over_90 = balances[df["Bucket"].fillna("").isin(["91+", "90+"])].sum()
     age = pd.to_numeric(df.get("Age", 0), errors="coerce").fillna(0).clip(lower=0)
-    positive = balances.where(invoice_mask, 0).clip(lower=0)
+    positive = balances.clip(lower=0)
     weighted_age = float((age * positive).sum() / positive.sum()) if positive.sum() else 0
     return {
         "total": float(total), "past_due": float(past_due),
-        "current_pct": float(current / metrics["Invoice Total"]) if metrics["Invoice Total"] else 0,
+        "current_pct": float(current / total) if total else 0,
         "dso": weighted_age, "customers": int(df.loc[balances.ne(0), "Reporting Customer"].nunique()),
         "over_90": float(over_90),
     }
@@ -57,14 +55,15 @@ def _weekly_activity(df: pd.DataFrame, snapshot_date: pd.Timestamp | None) -> di
     work["Date"] = pd.to_datetime(work.get("Date"), errors="coerce")
     start = snapshot_date - pd.Timedelta(days=6)
     week = work[work["Date"].between(start, snapshot_date, inclusive="both")].copy()
-    masks = ar_transaction_masks(week)
+    transaction = _norm_text(week["Transaction Type"])
+    reason = _norm_text(week["Deduction Type"])
     gross = pd.to_numeric(week.get("Amount (Gross)", 0), errors="coerce").fillna(0).abs()
     open_balance = pd.to_numeric(week.get("Open Balance", 0), errors="coerce").fillna(0).abs()
 
-    invoice_mask = masks["invoice"]
-    credit_mask = masks["credit"]
-    recovery_mask = masks["recovery"]
-    chargeback_mask = masks["chargeback"] & ~recovery_mask
+    invoice_mask = transaction.str.contains("invoice", regex=False) & ~reason.eq("holdback")
+    credit_mask = transaction.str.contains("credit", regex=False)
+    recovery_mask = transaction.str.contains("chargeback", regex=False) & reason.isin(["duplicate pmt", "overpayment", "on account payment (oap)"])
+    chargeback_mask = transaction.str.contains("chargeback", regex=False) & ~recovery_mask
 
     result["sales"] = float(gross[invoice_mask].sum())
     result["credits"] = float(gross[credit_mask].sum())
@@ -113,23 +112,34 @@ previous_pos = _position_metrics(previous) if not previous.empty else None
 current_activity = _weekly_activity(current, snapshot_date)
 previous_activity = _weekly_activity(previous, previous_date) if not previous.empty else None
 
-section("Financial Position", "Where receivables stand as of the current Monday snapshot.")
-kpi_row([
-    {"label":"Total AR", "value":format_money(current_pos["total"], 2), "delta":_delta(current_pos["total"], previous_pos["total"] if previous_pos else None), "inverse":True},
-    {"label":"Past Due", "value":format_money(current_pos["past_due"], 2), "delta":_delta(current_pos["past_due"], previous_pos["past_due"] if previous_pos else None), "inverse":True},
-    {"label":"Current %", "value":f'{current_pos["current_pct"]:.1%}', "delta":_delta(current_pos["current_pct"], previous_pos["current_pct"] if previous_pos else None, money=False, percent_value=True)},
-    {"label":"Avg. Days Outstanding", "value":f'{current_pos["dso"]:.0f}', "delta":_delta(current_pos["dso"], previous_pos["dso"] if previous_pos else None, money=False), "inverse":True},
-    {"label":"Active Customers", "value":f'{current_pos["customers"]:,}', "delta":_delta(current_pos["customers"], previous_pos["customers"] if previous_pos else None, money=False)},
-    {"label":"90+ Exposure", "value":format_money(current_pos["over_90"], 2), "delta":_delta(current_pos["over_90"], previous_pos["over_90"] if previous_pos else None), "inverse":True},
-])
+section("Financial Position — Invoices & Chargebacks", "Total open AR including chargebacks, as of the selected snapshot.")
+st.markdown("""
+<style>
+.kpi-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin-top:8px}
+.kpi-card{display:flex;align-items:center;gap:16px;background:#fff;border:1px solid #DED9D0;border-left:4px solid #F2B51D;border-radius:11px;padding:16px 18px;min-height:112px}
+.kpi-icon{width:54px;height:54px;min-width:54px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:#FFF4D4;border:1px solid #F4D988;color:#C48700;font-size:1.7rem;font-weight:900}
+.kpi-copy{min-width:0}
+.kpi-label{color:#555B54;font-size:.82rem;font-weight:800}
+.kpi-value{color:#171A18;font-size:1.72rem;line-height:1.12;font-weight:900;margin-top:5px;white-space:nowrap}
+.kpi-sub{color:#596057;font-size:.82rem;margin-top:5px}
+</style>
+<div class="kpi-grid">
+""" + "".join([
+    f'<div class="kpi-card"><div class="kpi-icon">$</div><div class="kpi-copy"><div class="kpi-label">Total AR (Invoices + Chargebacks)</div><div class="kpi-value">{format_money(current_pos["total"], 2)}</div><div class="kpi-sub">{_delta(current_pos["total"], previous_pos["total"] if previous_pos else None)}</div></div></div>',
+    f'<div class="kpi-card"><div class="kpi-icon">◷</div><div class="kpi-copy"><div class="kpi-label">Past Due (Invoices + Chargebacks)</div><div class="kpi-value">{format_money(current_pos["past_due"], 2)}</div><div class="kpi-sub">{_delta(current_pos["past_due"], previous_pos["past_due"] if previous_pos else None)}</div></div></div>',
+    f'<div class="kpi-card"><div class="kpi-icon">%</div><div class="kpi-copy"><div class="kpi-label">Current %</div><div class="kpi-value">{current_pos["current_pct"]:.1%}</div><div class="kpi-sub">{_delta(current_pos["current_pct"], previous_pos["current_pct"] if previous_pos else None, money=False, percent_value=True)}</div></div></div>',
+    f'<div class="kpi-card"><div class="kpi-icon">📅</div><div class="kpi-copy"><div class="kpi-label">Avg. Days Outstanding</div><div class="kpi-value">{current_pos["dso"]:.0f}</div><div class="kpi-sub">{_delta(current_pos["dso"], previous_pos["dso"] if previous_pos else None, money=False)}</div></div></div>',
+    f'<div class="kpi-card"><div class="kpi-icon">👥</div><div class="kpi-copy"><div class="kpi-label">Active Customers</div><div class="kpi-value">{current_pos["customers"]:,}</div><div class="kpi-sub">{_delta(current_pos["customers"], previous_pos["customers"] if previous_pos else None, money=False)}</div></div></div>',
+    f'<div class="kpi-card"><div class="kpi-icon">▤</div><div class="kpi-copy"><div class="kpi-label">90+ Exposure (Invoices + Chargebacks)</div><div class="kpi-value">{format_money(current_pos["over_90"], 2)}</div><div class="kpi-sub">{_delta(current_pos["over_90"], previous_pos["over_90"] if previous_pos else None)}</div></div></div>',
+]) + "</div>", unsafe_allow_html=True)
 
-section("This Week's Activity", "Transactions dated within the seven-day period ending on the selected Monday snapshot.")
-kpi_row([
-    {"label":"New Sales · Gross Invoices", "value":format_money(current_activity["sales"], 2), "delta":_delta(current_activity["sales"], previous_activity["sales"] if previous_activity else None)},
-    {"label":"New Credit Memos", "value":format_money(current_activity["credits"], 2), "delta":_delta(current_activity["credits"], previous_activity["credits"] if previous_activity else None), "inverse":True},
-    {"label":"New Chargebacks", "value":format_money(current_activity["chargebacks"], 2), "delta":_delta(current_activity["chargebacks"], previous_activity["chargebacks"] if previous_activity else None), "inverse":True},
-    {"label":"CB Recoveries", "value":format_money(current_activity["recoveries"], 2), "delta":_delta(current_activity["recoveries"], previous_activity["recoveries"] if previous_activity else None)},
-])
+section("This Week's Activity — New Transactions", "Gross invoices, credit memos, chargebacks, and recoveries dated in the last 7 days.")
+st.markdown('<div class="kpi-grid">' + "".join([
+    f'<div class="kpi-card"><div class="kpi-icon">$</div><div class="kpi-copy"><div class="kpi-label">New Sales (Gross Invoices)</div><div class="kpi-value">{format_money(current_activity["sales"], 2)}</div><div class="kpi-sub">{_delta(current_activity["sales"], previous_activity["sales"] if previous_activity else None)}</div></div></div>',
+    f'<div class="kpi-card"><div class="kpi-icon">−</div><div class="kpi-copy"><div class="kpi-label">New Credit Memos</div><div class="kpi-value">{format_money(current_activity["credits"], 2)}</div><div class="kpi-sub">{_delta(current_activity["credits"], previous_activity["credits"] if previous_activity else None)}</div></div></div>',
+    f'<div class="kpi-card"><div class="kpi-icon">⌑</div><div class="kpi-copy"><div class="kpi-label">New Chargebacks (Deductions)</div><div class="kpi-value">{format_money(current_activity["chargebacks"], 2)}</div><div class="kpi-sub">{_delta(current_activity["chargebacks"], previous_activity["chargebacks"] if previous_activity else None)}</div></div></div>',
+    f'<div class="kpi-card"><div class="kpi-icon">↻</div><div class="kpi-copy"><div class="kpi-label">CB Recoveries</div><div class="kpi-value">{format_money(current_activity["recoveries"], 2)}</div><div class="kpi-sub">{_delta(current_activity["recoveries"], previous_activity["recoveries"] if previous_activity else None)}</div></div></div>',
+]) + "</div>", unsafe_allow_html=True)
 
 insights = []
 if previous_pos:
@@ -146,10 +156,9 @@ insight_box("Monday Overview", insights)
 
 left, right = st.columns([1, 1.05], gap="large")
 with left:
-    section("Cash at Risk", "Invoice balances by aging bucket; chargebacks are excluded.")
+    section("Cash at Risk", "Open AR by aging bucket.")
     bucket_order = ["Current", "1-14", "15-30", "31-60", "61-90", "91+"]
-    invoice_current = current[ar_transaction_masks(current)["invoice"]]
-    aging = invoice_current.groupby("Bucket", dropna=False)["Open Balance"].sum().reindex(bucket_order).fillna(0)
+    aging = current.groupby("Bucket", dropna=False)["Open Balance"].sum().reindex(bucket_order).fillna(0)
     colors = [GREEN_2, "#6E8D7E", "#A7A58B", YELLOW, "#D98D55", RED]
     fig = go.Figure(go.Bar(
         x=aging.values, y=aging.index, orientation="h",
@@ -172,91 +181,27 @@ with right:
 section("Executive Watchlist", "Accounts with the largest aged balances and collection exposure.")
 watch = current.copy()
 watch["Open Balance"] = pd.to_numeric(watch["Open Balance"], errors="coerce").fillna(0)
-watch["Transaction Type Normalized"] = _norm_text(watch.get("Transaction Type", pd.Series("", index=watch.index)))
-watch["Deduction Type Normalized"] = _norm_text(
-    watch.get("Deduction Type", watch.get("Transaction Reason", pd.Series("", index=watch.index)))
-)
-watch["Bucket"] = (
-    watch.get("Bucket", pd.Series("Unknown", index=watch.index))
-    .fillna("Unknown").astype(str).str.strip()
-    .str.replace(r"^91\+.*$", "91+", regex=True)
-    .str.replace(r"^90\+.*$", "91+", regex=True)
-    .str.replace(r"^61\s*[-–]\s*90.*$", "61-90", regex=True)
-    .str.replace(r"^31\s*[-–]\s*60.*$", "31-60", regex=True)
-    .str.replace(r"^15\s*[-–]\s*30.*$", "15-30", regex=True)
-    .str.replace(r"^1\s*[-–]\s*14.*$", "1-14", regex=True)
-    .str.replace(r"^Current.*$", "Current", regex=True, case=False)
-)
-
-watch_masks = ar_transaction_masks(watch)
-is_cb = watch_masks["chargeback"]
-is_credit = watch_masks["credit"]
-is_payment = watch_masks["payment"]
-is_holdback = watch_masks["holdback"]
-is_invoice = watch_masks["invoice"]
-
-invoice_watch = watch[is_invoice].copy()
-invoice_watch["Current"] = np.where(invoice_watch["Bucket"].eq("Current"), invoice_watch["Open Balance"], 0)
-invoice_watch["1-30"] = np.where(invoice_watch["Bucket"].isin(["1-14", "15-30"]), invoice_watch["Open Balance"], 0)
-invoice_watch["31-60"] = np.where(invoice_watch["Bucket"].eq("31-60"), invoice_watch["Open Balance"], 0)
-invoice_watch["61-90"] = np.where(invoice_watch["Bucket"].eq("61-90"), invoice_watch["Open Balance"], 0)
-invoice_watch["91+"] = np.where(invoice_watch["Bucket"].eq("91+"), invoice_watch["Open Balance"], 0)
-invoice_watch["Past Due"] = invoice_watch[["1-30", "31-60", "61-90", "91+"]].sum(axis=1)
-
-invoice_aging = invoice_watch.groupby("Reporting Customer", dropna=False).agg(
-    **{
-        "Current": ("Current", "sum"),
-        "1-30": ("1-30", "sum"),
-        "31-60": ("31-60", "sum"),
-        "61-90": ("61-90", "sum"),
-        "91+": ("91+", "sum"),
-        "Past Due": ("Past Due", "sum"),
-    }
+watch["Past Due"] = np.where(watch["Bucket"].eq("Current"), 0, watch["Open Balance"])
+watch["90+ Balance"] = np.where(watch["Bucket"].isin(["91+", "90+"]), watch["Open Balance"], 0)
+watchlist = watch.groupby("Reporting Customer", dropna=False).agg(
+    **{"Open Balance":("Open Balance", "sum"), "Past Due":("Past Due", "sum"), "90+ Balance":("90+ Balance", "sum")},
+    Channel=("Channel Clean", "first"), Terms=("Terms: Name", "first"),
 ).reset_index()
-
-customer_total = watch.groupby("Reporting Customer", dropna=False)["Open Balance"].sum().rename("Total AR").reset_index()
-customer_info = watch.groupby("Reporting Customer", dropna=False).agg(
-    Channel=("Channel Clean", "first"),
-    Terms=("Terms: Name", "first"),
-).reset_index()
-
-watchlist = customer_total.merge(invoice_aging, on="Reporting Customer", how="left").merge(
-    customer_info, on="Reporting Customer", how="left"
-)
-for col in ["Current", "1-30", "31-60", "61-90", "91+", "Past Due"]:
-    watchlist[col] = pd.to_numeric(watchlist[col], errors="coerce").fillna(0)
-
-watchlist["Past Due %"] = np.where(
-    watchlist["Total AR"].ne(0),
-    watchlist["Past Due"] / watchlist["Total AR"],
-    0,
-)
+watchlist["Past Due %"] = np.where(watchlist["Open Balance"].ne(0), watchlist["Past Due"] / watchlist["Open Balance"], 0)
 watchlist["Priority"] = np.select(
-    [
-        watchlist["91+"] >= 50000,
-        watchlist["Past Due"] >= 100000,
-        watchlist["Past Due %"] >= .75,
-    ],
-    ["Critical", "High", "Elevated"],
-    default="Monitor",
+    [watchlist["90+ Balance"] >= 50000, watchlist["Past Due"] >= 100000, watchlist["Past Due %"] >= .75],
+    ["Critical", "High", "Elevated"], default="Monitor",
 )
-watchlist = watchlist.sort_values(["91+", "Past Due", "Total AR"], ascending=False).head(12)
-watchlist = watchlist[[
-    "Reporting Customer", "Current", "1-30", "31-60", "61-90", "91+",
-    "Total AR", "Past Due", "Channel", "Terms", "Past Due %", "Priority"
-]]
-
+watchlist = watchlist.sort_values(["90+ Balance", "Past Due"], ascending=False).head(12)
 st.dataframe(
-    watchlist.style.format({
-        "Current": "${:,.2f}",
-        "1-30": "${:,.2f}",
-        "31-60": "${:,.2f}",
-        "61-90": "${:,.2f}",
-        "91+": "${:,.2f}",
-        "Total AR": "${:,.2f}",
-        "Past Due": "${:,.2f}",
-        "Past Due %": "{:.1%}",
-    }),
+    watchlist.style.format(
+        {
+            "Open Balance": "${:,.2f}",
+            "Past Due": "${:,.2f}",
+            "90+ Balance": "${:,.2f}",
+            "Past Due %": "{:.1%}",
+        }
+    ),
     use_container_width=True,
     hide_index=True,
 )
