@@ -5,11 +5,14 @@ from datetime import date
 import pandas as pd
 
 CHARGEBACK_REASONS = {
-    "Cash Discount", "Clearing", "Compliance", "CoOp", "Damages", "Duplicate PMT",
-    "Freight", "Handling", "Marketing", "Merchandising", "Misshipment",
-    "New Store / Remodel", "On Account Payment (OAP)", "Overpayment", "Placements",
-    "PMT Transfer", "Price Protection", "Pricing", "Rebate", "Returns", "Shortage",
-    "Slotting", "Spoilage", "TPR", "Training",
+    "AR Adjustments", "Cash Application Clearing", "Cash Discount", "Clearing",
+    "Compliance", "CoOp", "Damages", "Freight", "Handling", "Marketing",
+    "Merchandising", "Misshipment", "New Store / Remodel", "Overpayment",
+    "Placements", "Price Protection", "Pricing", "Rebate / Promotion (Unapproved)",
+    "Returns", "Shortage", "Slotting", "Spoilage", "TPR", "Training",
+    "AR CB Duplicate PMT", "Small Balance Write-Off", "Rebate", "Promotion",
+    "Duplicate Payment", "Duplicate PMT", "Holdback", "On Account Payment",
+    "On Account Payment (OAP)",
 }
 
 REASON_ALIASES = {
@@ -107,20 +110,34 @@ def get_memo_reason(memo):
     return REASON_ALIASES.get(normalize_text(first), first)
 
 
+def is_chargeback_memo(memo):
+    if not memo or str(memo).strip() == "":
+        return False, ""
+    memo = str(memo).strip()
+    # Any pipe is a chargeback
+    if "|" in memo:
+        cat = memo.split("|")[0].strip()
+        return True, REASON_ALIASES.get(normalize_text(cat), cat)
+    # Exact or starts-with match against categories
+    m_lower = memo.lower()
+    for cat in CHARGEBACK_REASONS:
+        if m_lower == cat.lower() or m_lower.startswith(cat.lower() + " "):
+            return True, REASON_ALIASES.get(normalize_text(cat), cat)
+    return False, ""
+
+
 def classify_transaction(row):
     memo = row.get("Memo", "")
-    memo_reason = get_memo_reason(memo)
+    is_cb, cb_reason = is_chargeback_memo(memo)
     original_type = row.get("Transaction Type", row.get("Type", ""))
     original_type = "" if pd.isna(original_type) else str(original_type).strip()
-    if memo_reason == "Holdback":
-        return pd.Series(["Invoice", "Holdback"])
-    # The AR team marks known chargebacks with "AR CB" in the memo. NetSuite can
-    # still export those rows as invoices, so the marker must override the source type.
-    cb_marker_text = f"{normalize_text(original_type)} {normalize_text(memo)}"
-    if re.search(r"(?:^|\b)ar\s*cb\b", cb_marker_text):
-        return pd.Series(["Chargeback", "Other"])
-    if memo_reason in CHARGEBACK_REASONS:
-        return pd.Series(["Chargeback", memo_reason])
+
+    if is_cb:
+        # Holdbacks stay as Invoice per prior design
+        if cb_reason.lower() in ("holdback",):
+            return pd.Series(["Invoice", "Holdback"])
+        return pd.Series(["Chargeback", cb_reason])
+
     low = original_type.lower()
     if "payment" in low:
         return pd.Series(["Payment", ""])
