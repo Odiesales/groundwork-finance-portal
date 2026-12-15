@@ -181,7 +181,7 @@ def _render_summary_table(title, note, pivot_df):
     html = """
     <style>
     .summary-table {border-collapse:collapse;width:100%;font-size:0.82rem;margin-bottom:20px}
-    .summary-table th {background:#F2B51D;color:#171A18;font-weight:700;text-align:right;padding:8px 10px;border:1px solid #E3B42B}
+    .summary-table th {background:#F2B51D !important;color:#171A18 !important;font-weight:700;text-align:right;padding:8px 10px;border:1px solid #E3B42B}
     .summary-table th:first-child {text-align:left}
     .summary-table td {padding:7px 10px;border:1px solid #E3DDD2;text-align:right;background:#fff}
     .summary-table tr:nth-child(even) td {background:#F8F7F4}
@@ -226,12 +226,13 @@ with left:
     fig = go.Figure(go.Bar(
         x=aging.values, y=aging.index, orientation="h",
         marker_color=colors, text=[format_money(v, 2) for v in aging.values], textposition="outside",
+        textfont=dict(size=12),
         hovertemplate="%{y}: $%{x:,.2f}<extra></extra>",
     ))
     fig.update_layout(
         yaxis=dict(autorange="reversed"),
-        margin=dict(l=80, r=120, t=10, b=10),
-        xaxis=dict(range=[0, aging.max() * 1.15])
+        margin=dict(l=90, r=180, t=10, b=10),
+        xaxis=dict(range=[0, aging.max() * 1.35])
     )
     st.plotly_chart(chart_layout(fig, height=335), width='stretch')
 
