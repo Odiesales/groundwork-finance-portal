@@ -162,10 +162,14 @@ with left:
     colors = [GREEN_2, "#6E8D7E", "#A7A58B", YELLOW, "#D98D55", RED]
     fig = go.Figure(go.Bar(
         x=aging.values, y=aging.index, orientation="h",
-        marker_color=colors, text=[format_money(v, 2) for v in aging.values], textposition="auto",
+        marker_color=colors, text=[format_money(v, 2) for v in aging.values], textposition="outside",
         hovertemplate="%{y}: $%{x:,.2f}<extra></extra>",
     ))
-    fig.update_layout(yaxis=dict(autorange="reversed"))
+    fig.update_layout(
+        yaxis=dict(autorange="reversed"),
+        margin=dict(l=80, r=120, t=10, b=10),
+        xaxis=dict(range=[0, aging.max() * 1.15])
+    )
     st.plotly_chart(chart_layout(fig, height=335), width='stretch')
 
 with right:

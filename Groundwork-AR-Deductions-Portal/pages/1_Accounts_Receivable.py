@@ -329,6 +329,50 @@ CUSTOMER_SUMMARY_COLUMNS = [
 ]
 customer_summary = pd.DataFrame(records, columns=CUSTOMER_SUMMARY_COLUMNS)
 
+
+# Excel-style Executive Summary tables
+def _bucket_pivot(df, index_col, exclude_cb=False):
+    d = df.copy()
+    if exclude_cb:
+        d = d[~d["Transaction Type Normalized"].str.contains("chargeback", na=False)]
+    if d.empty or index_col not in d.columns:
+        return pd.DataFrame()
+    buckets = ["Current", "1-14", "15-30", "31-60", "61-90", "91+"]
+    pt = d.pivot_table(index=index_col, columns="Bucket", values="Open Balance", aggfunc="sum", fill_value=0)
+    for b in buckets:
+        if b not in pt.columns:
+            pt[b] = 0
+    pt = pt[buckets]
+    pt["Grand Total"] = pt.sum(axis=1)
+    pt["Past Due"] = pt[["1-14", "15-30", "31-60", "61-90", "91+"]].sum(axis=1)
+    return pt.sort_values("Past Due", ascending=False)
+
+def _render_summary_table(title, note, pivot_df):
+    if pivot_df.empty:
+        return
+    section_start(title, note)
+    display = pivot_df.copy()
+    display.index.name = None
+    for col in display.columns:
+        display[col] = display[col].apply(lambda x: money(x) if pd.notna(x) else "—")
+    st.dataframe(display, use_container_width=True, height=min(400, 40 + len(display) * 35))
+
+# AR by Type
+type_pt = _bucket_pivot(raw_df, "Transaction Type")
+_render_summary_table("AR by Type", "All transaction types including chargebacks", type_pt)
+
+# AR by Channel (excluding chargebacks)
+chan_pt = _bucket_pivot(raw_df, "Channel Clean", exclude_cb=True)
+_render_summary_table("AR by Channel (excluding chargebacks)", "Invoices, credit memos, and payments only", chan_pt)
+
+# AR by Terms (excluding chargebacks)
+terms_pt = _bucket_pivot(raw_df, "Terms: Name", exclude_cb=True)
+_render_summary_table("AR by Terms (excluding chargebacks)", "Invoices, credit memos, and payments only", terms_pt)
+
+# AR by Sales Rep (excluding chargebacks)
+rep_pt = _bucket_pivot(raw_df, "Sales Rep: Name", exclude_cb=True)
+_render_summary_table("AR by Sales Rep (excluding chargebacks)", "Invoices, credit memos, and payments only", rep_pt)
+
 section_start("1. Top 25 Customer Exposure", "Customers ranked by the selected exposure measure.")
 c_rank, c_show, c_export = st.columns([2.2, 1.2, 1])
 with c_rank:
