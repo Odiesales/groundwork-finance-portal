@@ -154,6 +154,49 @@ net_cb = current_activity["recoveries"] - current_activity["chargebacks"]
 insights.append(f'CB recoveries were {format_money(abs(net_cb), 2)} {"above" if net_cb >= 0 else "below"} new chargebacks.')
 insight_box("Monday Overview", insights)
 
+
+# Excel-style summary tables
+def _bucket_pivot(df, index_col, exclude_cb=False):
+    d = df.copy()
+    type_col = "Transaction Type Normalized" if "Transaction Type Normalized" in d.columns else "Transaction Type"
+    if exclude_cb and type_col in d.columns:
+        d = d[~d[type_col].astype(str).str.contains("chargeback", case=False, na=False)]
+    if d.empty or index_col not in d.columns:
+        return pd.DataFrame()
+    buckets = ["Current", "1-14", "15-30", "31-60", "61-90", "91+"]
+    pt = d.pivot_table(index=index_col, columns="Bucket", values="Open Balance", aggfunc="sum", fill_value=0)
+    for b in buckets:
+        if b not in pt.columns:
+            pt[b] = 0
+    pt = pt[buckets]
+    pt["Grand Total"] = pt.sum(axis=1)
+    pt["Past Due"] = pt[["1-14", "15-30", "31-60", "61-90", "91+"]].sum(axis=1)
+    return pt.sort_values("Past Due", ascending=False)
+
+def _render_summary_table(title, note, pivot_df):
+    if pivot_df.empty:
+        return
+    section(title, note)
+    display = pivot_df.copy()
+    display.index.name = None
+    for col in display.columns:
+        display[col] = display[col].apply(lambda x: format_money(x, 2) if pd.notna(x) else "—")
+    st.dataframe(display, use_container_width=True, height=min(400, 40 + len(display) * 35))
+
+type_col = "Transaction Type Normalized" if "Transaction Type Normalized" in current.columns else "Transaction Type"
+type_pt = _bucket_pivot(current, type_col)
+_render_summary_table("AR by Type", "All transaction types including chargebacks", type_pt)
+
+chan_col = "Channel Clean" if "Channel Clean" in current.columns else "Sales Channel: Name"
+chan_pt = _bucket_pivot(current, chan_col, exclude_cb=True)
+_render_summary_table("AR by Channel (excluding chargebacks)", "Invoices, credit memos, and payments only", chan_pt)
+
+terms_pt = _bucket_pivot(current, "Terms: Name", exclude_cb=True)
+_render_summary_table("AR by Terms (excluding chargebacks)", "Invoices, credit memos, and payments only", terms_pt)
+
+rep_pt = _bucket_pivot(current, "Sales Rep: Name", exclude_cb=True)
+_render_summary_table("AR by Sales Rep (excluding chargebacks)", "Invoices, credit memos, and payments only", rep_pt)
+
 left, right = st.columns([1, 1.05], gap="large")
 with left:
     section("Cash at Risk", "Open AR by aging bucket.")
