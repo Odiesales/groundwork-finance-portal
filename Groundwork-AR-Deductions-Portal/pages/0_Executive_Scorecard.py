@@ -177,6 +177,65 @@ def _render_summary_table(title, note, pivot_df):
     if pivot_df.empty:
         return
     section(title, note)
+    # Grand Total row
+    total_row = pivot_df.sum()
+    total_row.name = "Grand Total"
+    display = pd.concat([pivot_df, total_row.to_frame().T])
+    # Percentage row
+    grand = float(total_row.get("Grand Total", 0))
+    pct_row = (total_row / grand).fillna(0) if grand else total_row * 0
+    pct_row.name = "% of Total"
+    display = pd.concat([display, pct_row.to_frame().T])
+
+    html = """
+    <style>
+    .summary-table {border-collapse:collapse;width:100%;font-size:0.82rem;margin-bottom:20px}
+    .summary-table th {background:#F2B51D !important;color:#171A18 !important;font-weight:700;text-align:right;padding:8px 10px;border:1px solid #E3B42B}
+    .summary-table th:first-child {text-align:left}
+    .summary-table td {padding:7px 10px;border:1px solid #E3DDD2;text-align:right;background:#fff}
+    .summary-table tr:nth-child(even) td {background:#F8F7F4}
+    .summary-table td:first-child {text-align:left;font-weight:600;color:#171A18}
+    .summary-table tr.total-row td {background:#E2EFDA;font-weight:800;border-top:2px solid #07513F}
+    .summary-table tr.pct-row td {background:#F8F7F4;font-style:italic;color:#555}
+    </style>
+    <table class="summary-table">
+    <thead><tr><th></th>"""
+    for col in display.columns:
+        html += f"<th>{col}</th>"
+    html += "</tr></thead><tbody>"
+    for idx, row in display.iterrows():
+        is_total = str(idx) == "Grand Total"
+        is_pct = str(idx) == "% of Total"
+        cls = " class=\"total-row\"" if is_total else (" class=\"pct-row\"" if is_pct else "")
+        html += f"<tr{cls}><td>{idx}</td>"
+        for val in row:
+            if is_pct:
+                html += f"<td>{val:.1%}</td>"
+            else:
+                html += f"<td>{format_money(val, 2) if pd.notna(val) else '—'}</td>"
+        html += "</tr>"
+    html += "</tbody></table>"
+    st.markdown(html, unsafe_allow_html=True)
+
+type_col = "Transaction Type Normalized" if "Transaction Type Normalized" in d.columns else "Transaction Type"
+    if exclude_cb and type_col in d.columns:
+        d = d[~d[type_col].astype(str).str.contains("chargeback", case=False, na=False)]
+    if d.empty or index_col not in d.columns:
+        return pd.DataFrame()
+    buckets = ["Current", "1-14", "15-30", "31-60", "61-90", "91+"]
+    pt = d.pivot_table(index=index_col, columns="Bucket", values="Open Balance", aggfunc="sum", fill_value=0)
+    for b in buckets:
+        if b not in pt.columns:
+            pt[b] = 0
+    pt = pt[buckets]
+    pt["Grand Total"] = pt.sum(axis=1)
+    pt["Past Due"] = pt[["1-14", "15-30", "31-60", "61-90", "91+"]].sum(axis=1)
+    return pt.sort_values("Past Due", ascending=False)
+
+def _render_summary_table(title, note, pivot_df):
+    if pivot_df.empty:
+        return
+    section(title, note)
     # Styled HTML table matching dashboard
     html = """
     <style>
