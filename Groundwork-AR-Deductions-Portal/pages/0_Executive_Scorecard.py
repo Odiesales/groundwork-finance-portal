@@ -177,11 +177,31 @@ def _render_summary_table(title, note, pivot_df):
     if pivot_df.empty:
         return
     section(title, note)
-    display = pivot_df.copy()
-    display.index.name = None
-    for col in display.columns:
-        display[col] = display[col].apply(lambda x: format_money(x, 2) if pd.notna(x) else "—")
-    st.dataframe(display, use_container_width=True, height=min(400, 40 + len(display) * 35))
+    # Styled HTML table matching dashboard
+    html = """
+    <style>
+    .summary-table {border-collapse:collapse;width:100%;font-size:0.82rem;margin-bottom:20px}
+    .summary-table th {background:#07513F;color:#fff;font-weight:700;text-align:right;padding:8px 10px;border:1px solid #0A6B52}
+    .summary-table th:first-child {text-align:left}
+    .summary-table td {padding:7px 10px;border:1px solid #E3DDD2;text-align:right;background:#fff}
+    .summary-table tr:nth-child(even) td {background:#F8F7F4}
+    .summary-table td:first-child {text-align:left;font-weight:600;color:#171A18}
+    .summary-table tr.total-row td {background:#E2EFDA;font-weight:800;border-top:2px solid #07513F}
+    </style>
+    <table class="summary-table">
+    <thead><tr><th></th>"""
+    for col in pivot_df.columns:
+        html += f"<th>{col}</th>"
+    html += "</tr></thead><tbody>"
+    for idx, row in pivot_df.iterrows():
+        is_total = str(idx).lower() in ("total", "grand total")
+        cls = ' class="total-row"' if is_total else ""
+        html += f"<tr{cls}><td>{idx}</td>"
+        for val in row:
+            html += f"<td>{format_money(val, 2) if pd.notna(val) else '—'}</td>"
+        html += "</tr>"
+    html += "</tbody></table>"
+    st.markdown(html, unsafe_allow_html=True)
 
 type_col = "Transaction Type Normalized" if "Transaction Type Normalized" in current.columns else "Transaction Type"
 type_pt = _bucket_pivot(current, type_col)
